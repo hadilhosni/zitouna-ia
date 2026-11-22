@@ -1,0 +1,18 @@
+streamlit>=1.38,<2
+sentence-transformers>=3.0,<4
+faiss-cpu>=1.8,<2
+pypdf>=5.0,<6
+torch>=2.2,<3
+torchvision>=0.17,<1
+Pillow>=10,<12
+numpy>=1.26,<3
+scikit-learn>=1.4,<2
+pytest>=8,<9
+openai-whisper>=20250625,<2027
+soundfile>=0.12,<1
+pyttsx3>=2.90,<3
+
+# Optionnels, entièrement locaux :
+# sounddevice>=0.5
+# scipy>=1.13
+# TTS>=0.22

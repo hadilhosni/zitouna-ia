@@ -1,0 +1,26 @@
+{
+  "samples": 970,
+  "accuracy": 0.6835051546391753,
+  "classes": [
+    "Kus_Gozu_Mantari",
+    "Pas_Akari",
+    "Saglikli"
+  ],
+  "confusion_matrix": [
+    [
+      387,
+      13,
+      0
+    ],
+    [
+      107,
+      183,
+      10
+    ],
+    [
+      141,
+      36,
+      93
+    ]
+  ]
+}

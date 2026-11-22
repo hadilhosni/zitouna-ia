@@ -1,0 +1,17 @@
+{
+  "retrieval": {
+    "model_name": "paraphrase-multilingual-MiniLM-L12-v2",
+    "top_k": 5,
+    "min_score": 0.42
+  },
+  "vision": {
+    "image_size": 224,
+    "min_confidence": 0.60,
+    "classes": ["Kus_Gozu_Mantari", "Pas_Akari", "Saglikli"]
+  },
+  "safety": {
+    "refuse_outside_corpus": true,
+    "prohibit_pesticide_dosage": true,
+    "max_context_chars": 12000
+  }
+}
