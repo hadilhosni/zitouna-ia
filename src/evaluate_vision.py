@@ -22,7 +22,7 @@ def main() -> None:
         transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
     ])
     dataset = datasets.ImageFolder(args.data, transform=transform)
-    checkpoint = torch.load(args.model, map_location="cpu")
+    checkpoint = torch.load(args.model, map_location="cpu", weights_only=True)
     classes = tuple(checkpoint["classes"])
     model = build_model(len(classes))
     model.load_state_dict(checkpoint["state_dict"])

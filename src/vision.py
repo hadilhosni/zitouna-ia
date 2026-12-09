@@ -26,7 +26,7 @@ def build_model(class_count: int) -> torch.nn.Module:
 
 
 def predict(image: Image.Image, model_path: str | Path, classes: Sequence[str]) -> tuple[str, float]:
-    checkpoint = torch.load(model_path, map_location="cpu")
+    checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
     classes = tuple(checkpoint.get("classes", classes))
     model = build_model(len(classes))
     model.load_state_dict(checkpoint["state_dict"])

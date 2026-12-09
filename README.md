@@ -1,16 +1,21 @@
 # Zitouna IA — assistant agricole en darija
 
-Projet 100 % local : vision, ASR, RAG, génération contrôlée et TTS. Aucune clé API
-ou connexion à un fournisseur LLM distant n'est nécessaire.
+Projet conçu pour une exécution locale : vision, ASR, RAG et traduction. Aucune
+clé API ou connexion à un fournisseur distant n'est nécessaire pendant l'utilisation.
+Les modèles doivent être téléchargés une fois au préalable.
 
 ## Architecture
 
 1. Une image est classifiée par un modèle CNN entraîné localement.
-2. La question vocale est transcrite par Whisper local (ou saisie au clavier).
-3. La question, la classe prédite et la confiance sont recherchées dans l'index local.
-4. Le garde-fou refuse toute réponse lorsque la pertinence est inférieure au seuil.
-5. La réponse est générée uniquement à partir des passages retrouvés et cite ses sources.
-6. La lecture audio utilise Piper/Coqui local si configuré.
+2. La question vocale est enregistrée dans le navigateur, convertie localement en
+   WAV mono 16 kHz, puis transcrite par Whisper local (ou saisie au clavier).
+3. La question en derja est traduite localement en français, puis recherchée avec la
+   question originale dans un index hybride local (similarité multilingue et termes).
+4. Le garde-fou refuse une réponse sans preuve pertinente ou sans lien établi avec l'olivier.
+5. Seuls les courts passages retrouvés sont traduits en derja ; leurs sources et pages
+   restent affichées. Aucune réponse pré-écrite ne peut s'appliquer au mauvais sujet.
+6. Un module TTS Windows local est disponible, mais la lecture audio n'est pas
+   encore intégrée à l'interface.
 
 Le mode extractif reste fonctionnel sans LLM local : il assemble les passages cités
 et ne complète jamais avec des connaissances externes.
@@ -44,23 +49,47 @@ LLM local seront lents sans GPU dédié.
 ```text
 data/
   documents/       # PDF téléchargés manuellement depuis FAO, EPPO, CIHEAM, etc.
-  images/
-    train/<classe>/
-    val/<classe>/
-    test/<classe>/
+  train/<classe>/  # images d'entraînement
+  val/<classe>/    # images de validation
+  test/<classe>/   # images de test
   audio/
 models/
 ```
 
 Le projet ne télécharge pas les données automatiquement. Placez les PDF sous
-`data/documents`. Le dataset d'images doit suivre la structure déjà utilisée :
+`data/documents`. Le dataset d'images doit suivre cette structure :
 `data/train/<classe>`, `data/val/<classe>` et `data/test/<classe>`.
 Le dossier `data/documents` doit contenir au moins un PDF avant de lancer
 `src.ingest` ; sinon la commande s'arrête avec `Aucun PDF exploitable`.
+Si Poppler (`pdftotext`) est dans le `PATH`, l'indexeur l'utilise en mode layout,
+qui préserve mieux l'ordre de lecture des PDF arabes. Sans Poppler, il garde
+l'extraction de repli par `pypdf`.
 
 ## Commandes d'exécution
 
-Exécutez les étapes dans cet ordre après l'installation des dépendances :
+Téléchargez une fois le modèle de traduction local. Ce téléchargement nécessite
+Internet et environ 2,3 Go d'espace ; ensuite, les questions et réponses sont
+traduites sur le CPU, sans transmettre le texte à un service distant. Les poids
+sont ignorés par Git.
+
+```powershell
+.\.venv312\Scripts\python.exe -m src.download_translator
+```
+
+Le modèle NLLB-200 distilled 600M est distribué sous licence CC-BY-NC-4.0 et
+est un modèle de recherche, pas un traducteur spécialisé en agronomie. La derja
+et les termes techniques peuvent être mal traduits : les citations sont conservées,
+et les conseils de traitement ou de dosage doivent être confirmés par un ingénieur
+agricole.
+
+Il n'y a pas de liste fermée de questions : demandez en derja ce qui concerne
+l'olivier ou l'huile d'olive, avec vos propres mots. Par exemple : maladies ou
+ravageurs, symptômes, irrigation, taille, fertilisation, plantation, récolte,
+qualité ou conservation de l'huile. La réponse dépend des informations présentes
+dans les PDF locaux ; si une formulation est vague, le système cherche la question
+la plus proche, mais peut demander des précisions plutôt que d'inventer.
+
+Exécutez les autres étapes après l'installation des dépendances :
 les étapes RAG (1, 6 et 8) nécessitent un index construit à partir d'au moins
 un PDF.
 
@@ -75,27 +104,33 @@ un PDF.
 .\.venv312\Scripts\python.exe -m src.evaluate_vision --data data/test --model models/olive_cnn.pt
 
 # 4. Télécharger une seule fois le modèle Whisper local
-.\.venv312\Scripts\python.exe -m src.download_whisper --model base --output models/whisper
+.\.venv312\Scripts\python.exe -m src.download_whisper --model small --output models/whisper
 
 # 5. Générer les visuels du rapport
 .\.venv312\Scripts\python.exe scripts/create_report_visuals.py
 
-# 6. Évaluer les questions RAG
+# 6. Générer la figure de classification CNN (projection PCA 2D)
+.\.venv312\Scripts\python.exe -m src.classification_figure
+
+# 7. Évaluer les questions RAG
 .\.venv312\Scripts\python.exe -m src.evaluate
 
-# 7. Lancer les tests
+# 8. Lancer les tests
 .\.venv312\Scripts\python.exe -m pytest -q
 
-# 8. Lancer l'application (laisser cette commande ouverte)
+# 9. Lancer l'application (laisser cette commande ouverte)
 .\.venv312\Scripts\python.exe -m streamlit run app.py
 ```
 
-Whisper est exécuté localement depuis `models/whisper/base.pt`. La commande
+Relancez l'étape 1 après toute modification des PDF ou de la logique de découpage afin
+que l'index contienne les nouveaux passages courts.
+
+Whisper est exécuté localement depuis `models/whisper/small.pt`. La commande
 `download_whisper` est une étape d'installation unique ; l'application ne
-télécharge aucun modèle pendant une requête. Le pipeline lit l'audio en mono
-16 kHz, transcrit en arabe et affiche langue, durée, segments, `avg_logprob`,
-`no_speech_prob` et une qualité estimée. Le modèle `small` peut améliorer la
-derja mais sera plus lent sur CPU.
+télécharge aucun modèle pendant une requête. Le pipeline lit l'audio en mono 16 kHz, transcrit en arabe et calcule une qualité
+estimée à partir de `avg_logprob` et `no_speech_prob`. L'interface bloque les
+transcriptions jugées trop faibles. Le modèle `small` peut améliorer la derja,
+mais sera plus lent sur CPU.
 
 Les classes vision sont présentées en arabe : `Saglikli` devient « سليم / صحي »,
 `Kus_Gozu_Mantari` devient « مرض عين الطاووس » et `Pas_Akari` devient « سوس
@@ -103,10 +138,9 @@ Les classes vision sont présentées en arabe : `Saglikli` devient « سليم /
 les questions sur عين الطاووس avec les termes EPPO. Les détails de dosage sont
 retirés de la réponse et remplacés par une orientation vers un conseiller.
 
-Le TTS utilise `pyttsx3` et Windows SAPI localement. Installez une voix arabe
-dans les paramètres Windows pour obtenir une lecture correcte de la derja ;
-sans voix arabe, l'application conserve la réponse écrite et affiche clairement
-la raison au lieu d'utiliser un service distant.
+Le helper optionnel `src.tts` utilise `pyttsx3` et Windows SAPI localement.
+Il n'est pas encore appelé par l'interface. Pour l'utiliser, installez une voix
+arabe dans les paramètres Windows.
 
 ## Sécurité
 
@@ -117,5 +151,5 @@ la raison au lieu d'utiliser un service distant.
 - citation de document et page pour chaque réponse ;
 - journal JSON des décisions pour l'évaluation et la démonstration.
 
-Voir [REPORT.md](REPORT.md) pour le rapport académique, les limites et le protocole
-de validation demandé par le jury.
+Les cas d'évaluation RAG sont dans `evaluation/questions.json` et les derniers
+résultats de vision dans `evaluation/vision_results.json`.

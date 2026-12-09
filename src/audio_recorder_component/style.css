@@ -1,0 +1,19 @@
+* { box-sizing: border-box; }
+:host {
+  color: #2f5d1a;
+  direction: rtl;
+  font: 600 16px "Segoe UI", Tahoma, sans-serif;
+}
+button {
+  background: #fff;
+  border: 2px solid #cfe0a6;
+  border-radius: 12px;
+  color: #3f7a1a;
+  cursor: pointer;
+  font: inherit;
+  min-height: 48px;
+  padding: 8px 14px;
+  width: 100%;
+}
+button:disabled { cursor: wait; opacity: .7; }
+#status { font-size: 14px; min-height: 22px; padding-top: 6px; }

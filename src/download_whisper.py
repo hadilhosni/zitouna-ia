@@ -6,7 +6,7 @@ from pathlib import Path
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Télécharger une fois les poids Whisper pour usage local.")
-    parser.add_argument("--model", default="base", choices=["tiny", "base", "small", "medium"])
+    parser.add_argument("--model", default="small", choices=["tiny", "base", "small", "medium"])
     parser.add_argument("--output", default="models/whisper")
     args = parser.parse_args()
     import whisper

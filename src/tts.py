@@ -9,8 +9,13 @@ def speak_local(text: str, output_path: str | Path) -> Path:
         import pyttsx3
     except ImportError as exc:
         raise RuntimeError("Installez pyttsx3 pour activer le TTS local.") from exc
-    engine = pyttsx3.init()
-    voices = engine.getProperty("voices")
+    try:
+        engine = pyttsx3.init()
+        voices = engine.getProperty("voices")
+    except Exception as exc:
+        raise RuntimeError(
+            "Le moteur TTS Windows SAPI est indisponible dans cet environnement."
+        ) from exc
     arabic = next(
         (voice for voice in voices if "ar" in f"{voice.id} {voice.name}".lower()),
         None,

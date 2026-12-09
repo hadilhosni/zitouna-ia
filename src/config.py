@@ -10,6 +10,8 @@ class RetrievalConfig:
     model_name: str
     top_k: int
     min_score: float
+    documents_dir: str = "data/documents/arabe"
+    use_translation: bool = False
 
 
 @dataclass(frozen=True)

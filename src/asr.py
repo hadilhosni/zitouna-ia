@@ -59,7 +59,7 @@ def _load_model(model_path: str):
 
 def transcribe(
     audio_path: str | Path,
-    model_size: str = "base",
+    model_size: str = "small",
     model_dir: str | Path = "models/whisper",
 ) -> TranscriptionResult:
     """Transcrit avec un checkpoint Whisper déjà présent sur le disque.

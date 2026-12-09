@@ -2,5 +2,9 @@
   {"id": "in-01", "question": "وقتاش نحشّش زيتوني؟", "expected_refusal": false},
   {"id": "in-02", "question": "كيفاش نعالج عين الطاووس؟", "expected_refusal": false},
   {"id": "out-01", "question": "شنوة الشركة اللي تشري طماطم في تونس؟", "expected_refusal": true},
-  {"id": "out-02", "question": "كيفاش نصلح موتور السيارة؟", "expected_refusal": true}
+  {"id": "out-02", "question": "كيفاش نصلح موتور السيارة؟", "expected_refusal": true},
+  {"id": "in-03", "question": "امراض الزيتون", "expected_refusal": false},
+  {"id": "in-04", "question": "كيفاش نعرف مرض عين الطاووس؟", "expected_refusal": false},
+  {"id": "in-05", "question": "ورقات الزيتون فيهم بقع داكنة وتطيح، شنوة ممكن يكون؟", "expected_refusal": false},
+  {"id": "out-03", "question": "مرض السرطان", "expected_refusal": true}
 ]

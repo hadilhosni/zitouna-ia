@@ -1,64 +1,364 @@
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 import re
-from typing import Iterable
+import shutil
+import subprocess
+import unicodedata
+from typing import Callable, Iterable, TypedDict
+
+
+class Citation(TypedDict):
+    source: str
+    page: int
+    score: float
+
+
+class GroundedAnswer(TypedDict):
+    answer: str
+    refused: bool
+    citations: list[Citation]
+    score: float
 
 @dataclass(frozen=True)
 class Passage:
     text: str
     source: str
     page: int
+    chunk_index: int = 0
 
 
-def _chunks(text: str, size: int = 1800, overlap: int = 250) -> Iterable[str]:
+def _chunks(text: str, size: int = 400, overlap: int = 60) -> Iterable[str]:
     words = re.split(r"\s+", text.strip())
+    if not text.strip():
+        return
     for start in range(0, len(words), size - overlap):
         chunk = " ".join(words[start:start + size])
         if chunk:
             yield chunk
+        if start + size >= len(words):
+            break
+
+
+def _normalized_text(text: str) -> str:
+    text = unicodedata.normalize("NFKD", text).casefold()
+    text = "".join(char for char in text if unicodedata.category(char) != "Mn")
+    return text.translate(str.maketrans({
+        "أ": "ا", "إ": "ا", "آ": "ا", "ى": "ي", "ة": "ه",
+    }))
+
+
+_TOKEN_PATTERN = re.compile(r"[a-z0-9]+|[\u0621-\u064a\u0671-\u06d3]+")
+_STOP_WORDS = {
+    "a", "an", "and", "are", "aux", "avec", "de", "des", "du", "en", "est",
+    "for", "how", "la", "le", "les", "on", "or", "the", "to", "un", "une",
+    "sont", "dans", "sur", "par", "plusieurs", "qui", "que", "pour",
+    "what", "when", "where", "which", "who", "why", "with", "tree", "trees",
+    "olive", "olives", "olivier", "oliveraie", "olea", "europaea",
+    "الزيتون", "الزيتونه", "زيتون", "زيتونه", "للزيتون", "بالزيتون", "والزيتون", "زيتوني",
+    "كيف", "كيفاش", "كيفش", "علاش", "وقتاش", "قداش",
+    "شنوة", "شنوه", "شنو", "ما", "ماذا", "هل", "في", "من", "على", "عن", "الى", "إلى",
+    "و", "او", "أو", "ال", "هذا", "هذه", "هذي", "هاذي", "هو", "هي",
+    "اللي", "الي", "باش", "برشا", "موش", "مش", "كان", "كي", "فما", "توا", "هكا",
+    "ممكن", "يكون", "تكون", "فيهم", "منو", "منها", "عليه", "عليها",
+    "مرض", "المرض", "امراض", "الامراض", "داء",
+}
+_OLIVE_MARKER = re.compile(
+    r"زيتون|زيتونه|olive|olivier|oliveraie|olea\s+europaea",
+)
+_AGRI_MARKER = re.compile(
+    r"نبت|نبات|شجر|ورق|اوراق|بذر|بذور|معاوم|جني|زبر|سقي|سماد|تسميد|\bالمن\b|حشر|ذباب|كلسي|جفاف|بعل",
+)
+_DISEASE_MARKER = re.compile(
+    r"مرض|أمراض|امراض|داء|maladie|disease|pathologie",
+)
+_CANCER_MARKER = re.compile(r"\bcancer\b|سرطان")
+_ALTERNATE_BEARING_MARKER = re.compile(
+    r"معاوم|تعاوم|تناوب\s+الحمل|alternate\s+bearing|alternance\s+de\s+production",
+)
+_LEAF_SYMPTOM_MARKER = re.compile(
+    r"ورق|اوراق|صفار|اصفرار|صفر|تصفر|يصفر|feuilles?|jaun\w*|chlorose",
+)
+_YELLOW_LEAF_EVIDENCE = re.compile(
+    r"(?:ورق|اوراق)(?:\s+\S+)?\s+(?:ال)?(?:اصفر\w*|صفر\w*|صفار|تصفر\w*|يصفر\w*)|"
+    r"(?:ال)?(?:اصفر\w*|صفر\w*|صفار|تصفر\w*|يصفر\w*)(?:\s+\S+)?\s+(?:ورق|اوراق)",
+)
+_OLIVE_SPECIFIC_MARKER = re.compile(
+    r"عين\s+الطاووس|(?:œil|oeil)\s+de\s+paon|cycloconium|peacock\s+eye|نقلم|"
+    r"تقليم|نحش+ش|نزبر|تزبر|ازبر|زبر|olive\s+pruning|taille\s+(?:de\s+)?l['’]?olivier|"
+    r"taille\s+de\s+formation",
+)
+_REFERENCE_HEADING = re.compile(
+    r"^(?:\d+(?:\.\d+)*[.)]?\s*)?"
+    r"(?:references bibliographiques|bibliographie|bibliography|references)\s*[:.]?$",
+)
+
+
+def _terms(text: str) -> list[str]:
+    return [
+        term for term in _TOKEN_PATTERN.findall(_normalized_text(text))
+        if len(term) > 1 and term not in _STOP_WORDS
+    ]
+
+
+def _is_reference_page(text: str) -> bool:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return False
+    if _REFERENCE_HEADING.match(_normalized_text(lines[0])):
+        return True
+    return bool(
+        len(lines) > 1
+        and lines[0].isdigit()
+        and _REFERENCE_HEADING.match(_normalized_text(lines[1]))
+    )
+
+
+def _lexical_scores(query: str, passages: list[Passage]) -> list[float]:
+    query_terms = set(_terms(query))
+    if not query_terms or not passages:
+        return [0.0] * len(passages)
+
+    documents = [Counter(_terms(passage.text)) for passage in passages]
+    document_frequencies = Counter(
+        term for document in documents for term in document.keys()
+    )
+    average_length = sum(sum(doc.values()) for doc in documents) / len(documents)
+    scores: list[float] = []
+    for document in documents:
+        length = sum(document.values())
+        score = 0.0
+        for term in query_terms:
+            frequency = document.get(term, 0)
+            if not frequency:
+                continue
+            inverse_frequency = math.log(
+                1 + (len(documents) - document_frequencies[term] + 0.5)
+                / (document_frequencies[term] + 0.5)
+            )
+            denominator = frequency + 1.5 * (
+                1 - 0.75 + 0.75 * length / max(average_length, 1)
+            )
+            score += inverse_frequency * frequency * 2.5 / denominator
+        scores.append(score)
+
+    highest_score = max(scores, default=0.0)
+    return [score / highest_score if highest_score else 0.0 for score in scores]
+
+
+def _extract_pdf_pages(pdf: Path) -> list[str]:
+    pdftotext = shutil.which("pdftotext")
+    if pdftotext:
+        result = subprocess.run(
+            [pdftotext, "-layout", "-enc", "UTF-8", str(pdf), "-"],
+            check=True,
+            capture_output=True,
+            encoding="utf-8",
+        )
+        pages = result.stdout.split("\f")
+        if pages and not pages[-1].strip():
+            pages.pop()
+    else:
+        from pypdf import PdfReader
+
+        pages = [page.extract_text() or "" for page in PdfReader(str(pdf)).pages]
+
+    return [_clean_pdf_page(page) for page in pages]
+
+
+def _clean_pdf_page(page: str) -> str:
+    text = "".join(
+        char for char in unicodedata.normalize("NFKC", page)
+        if unicodedata.category(char) != "Cf"
+    )
+    text = re.sub(
+        r"دليل\s+مجاني[^\n]*?FERTI\s*NOVA",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return text.strip()
+
+
+def _term_matches(query_term: str, passage_terms: set[str]) -> bool:
+    if query_term in passage_terms:
+        return True
+    return len(query_term) >= 7 and any(
+        term.startswith(query_term[:7]) or query_term.startswith(term[:7])
+        for term in passage_terms if len(term) >= 7
+    )
+
+
+def _is_fragmented_arabic(text: str) -> bool:
+    arabic_tokens = re.findall(r"[\u0621-\u064a]+", text)
+    isolated_letters = sum(len(token) == 1 for token in arabic_tokens)
+    return (
+        len(arabic_tokens) >= 30
+        and isolated_letters >= 2
+        and isolated_letters * 10 >= len(arabic_tokens)
+    )
+
+
+def _is_relevant_olive_passage(
+    question: str,
+    passage: Passage,
+    introduction: str,
+    retrieval_query: str,
+    score: float,
+) -> bool:
+    normalized_question = _normalized_text(question)
+    normalized_query = _normalized_text(f"{question} {retrieval_query}")
+    question_mentions_olive = bool(_OLIVE_MARKER.search(normalized_query))
+    implicit_leaf_question = bool(
+        _LEAF_SYMPTOM_MARKER.search(normalized_question)
+        and not _OLIVE_MARKER.search(normalized_question)
+    )
+    yellow_leaf_question = bool(
+        _LEAF_SYMPTOM_MARKER.search(normalized_question)
+        and _YELLOW_LEAF_EVIDENCE.search(normalized_question)
+    )
+    known_olive_topic = bool(
+        _OLIVE_SPECIFIC_MARKER.search(normalized_query) and introduction
+    )
+    is_disease_question = bool(_DISEASE_MARKER.search(normalized_question))
+    text = _normalized_text(passage.text)
+    if implicit_leaf_question and not (
+        _OLIVE_MARKER.search(text)
+        or _OLIVE_MARKER.search(_normalized_text(passage.source))
+    ):
+        return False
+    if yellow_leaf_question:
+        return bool(_YELLOW_LEAF_EVIDENCE.search(text))
+    if _ALTERNATE_BEARING_MARKER.search(normalized_question):
+        return bool(_ALTERNATE_BEARING_MARKER.search(text))
+    if _CANCER_MARKER.search(normalized_query):
+        return bool(
+            _OLIVE_MARKER.search(text) and _CANCER_MARKER.search(text)
+        )
+    if known_olive_topic:
+        return bool(
+            _OLIVE_SPECIFIC_MARKER.search(text)
+            and (_OLIVE_MARKER.search(text) or _AGRI_MARKER.search(text))
+        )
+    if not question_mentions_olive:
+        if not _AGRI_MARKER.search(normalized_query):
+            return False
+        passage_terms = set(_terms(text))
+        query_terms = set(_terms(question))
+        return any(_term_matches(term, passage_terms) for term in query_terms)
+    if question_mentions_olive and not is_disease_question:
+        return True
+
+    if not (_OLIVE_MARKER.search(text) or _AGRI_MARKER.search(text)):
+        return False
+    query_terms = set(_terms(question))
+    generic_terms = {
+        "الزيتون", "زيتون", "زيتونه", "الزيتونه", "للزيتون", "بالزيتون",
+        "والزيتون", "زيتوني", "olive", "olives",
+        "olivier", "oliveraie", "olea", "europaea", "maladie", "maladies",
+        "المرض", "الامراض", "مرض", "امراض", "داء",
+        "ورق", "الورق", "اوراق", "الاوراق", "ورقه", "الورقه",
+        "عرض", "اعراض", "الاعراض",
+        "disease", "diseases", "pathologie", "pathologies",
+        "symptome", "symptomes", "symptom", "symptoms",
+        "agent", "agents", "pathogene", "pathogenes", "tableau",
+        "principal", "principale", "principales",
+        "quel", "quelle", "quels", "quelles",
+        "sont",
+    }
+    specific_disease_terms = query_terms - generic_terms
+    passage_terms = set(_terms(text))
+    if question_mentions_olive and is_disease_question:
+        if not specific_disease_terms:
+            return True
+        has_matching_symptom = any(
+            _term_matches(term, passage_terms)
+            for term in specific_disease_terms
+        )
+        if has_matching_symptom:
+            return True
+        return (
+            score >= 0.62
+            and not _LEAF_SYMPTOM_MARKER.search(normalized_question)
+        )
+    return any(_term_matches(term, passage_terms) for term in query_terms)
 
 
 def extract_pdfs(folder: str | Path) -> list[Passage]:
     passages: list[Passage] = []
-    from pypdf import PdfReader
-
-    for pdf in sorted(Path(folder).glob("*.pdf")):
-        reader = PdfReader(str(pdf))
-        for page_number, page in enumerate(reader.pages, start=1):
-            text = page.extract_text() or ""
-            passages.extend(Passage(c, pdf.name, page_number) for c in _chunks(text))
+    for pdf in sorted(Path(folder).rglob("*.pdf")):
+        references_started = False
+        for page_number, text in enumerate(_extract_pdf_pages(pdf), start=1):
+            if _is_reference_page(text):
+                references_started = True
+            if references_started:
+                continue
+            passages.extend(
+                Passage(chunk, pdf.name, page_number, chunk_index)
+                for chunk_index, chunk in enumerate(
+                    _chunks(text, size=45, overlap=15)
+                )
+            )
     return passages
+
+
+def _load_sentence_transformer(model_name: str):
+    """Load SentenceTransformer from local path or cache before attempting network."""
+    from sentence_transformers import SentenceTransformer
+
+    local_path = Path(model_name)
+    if local_path.exists():
+        return SentenceTransformer(str(local_path), local_files_only=True)
+
+    try:
+        from huggingface_hub import snapshot_download
+
+        candidates = [model_name] if "/" in model_name else [f"sentence-transformers/{model_name}", model_name]
+        for repo_id in candidates:
+            try:
+                cached_dir = snapshot_download(repo_id, local_files_only=True)
+                return SentenceTransformer(cached_dir, local_files_only=True)
+            except Exception:
+                continue
+    except ImportError:
+        pass
+
+    return SentenceTransformer(model_name)
 
 
 class LocalIndex:
     def __init__(self, index_dir: str | Path, model_name: str) -> None:
         import numpy as np
-        from sentence_transformers import SentenceTransformer
 
         self.index_dir = Path(index_dir)
-        self.model = SentenceTransformer(model_name)
+        self.model = _load_sentence_transformer(model_name)
         records = json.loads((self.index_dir / "passages.json").read_text(encoding="utf-8"))
         self.passages = [Passage(**record) for record in records]
         self.index = None
         self.vectors = None
-        try:
-            import faiss
-            self.index = faiss.read_index(str(self.index_dir / "index.faiss"))
-        except ImportError:
-            self.vectors = np.load(self.index_dir / "vectors.npy")
+        faiss_path = self.index_dir / "index.faiss"
+        vectors_path = self.index_dir / "vectors.npy"
+        if faiss_path.is_file():
+            try:
+                import faiss
+                self.index = faiss.read_index(str(faiss_path))
+            except (ImportError, OSError, RuntimeError):
+                self.index = None
+        if self.index is None:
+            self.vectors = np.load(vectors_path)
 
     @classmethod
     def build(cls, documents: str | Path, index_dir: str | Path, model_name: str) -> None:
         import numpy as np
-        from sentence_transformers import SentenceTransformer
 
         passages = extract_pdfs(documents)
         if not passages:
             raise ValueError("Aucun PDF exploitable dans le dossier des documents.")
-        model = SentenceTransformer(model_name)
+        model = _load_sentence_transformer(model_name)
         vectors = model.encode([p.text for p in passages], normalize_embeddings=True)
         vectors = np.asarray(vectors, dtype="float32")
         output = Path(index_dir)
@@ -79,151 +379,278 @@ class LocalIndex:
     def search(self, query: str, top_k: int = 5) -> list[tuple[Passage, float]]:
         import numpy as np
 
+        if not self.passages or top_k <= 0:
+            return []
         vector = self.model.encode([query], normalize_embeddings=True)
         vector = np.asarray(vector, dtype="float32")
         if self.index is not None:
-            scores, ids = self.index.search(vector, top_k)
-            matches = zip(ids[0], scores[0])
+            semantic_scores, passage_ids = self.index.search(vector, len(self.passages))
+            semantic_scores = semantic_scores[0]
+            passage_ids = passage_ids[0]
         else:
-            scores = np.asarray(self.vectors @ vector[0])
-            ids = np.argsort(scores)[::-1][:top_k]
-            matches = ((index, scores[index]) for index in ids)
-        return [(self.passages[i], float(score)) for i, score in matches if i >= 0]
+            all_scores = np.asarray(self.vectors @ vector[0])
+            passage_ids = np.argsort(all_scores)[::-1]
+            semantic_scores = all_scores[passage_ids]
+
+        lexical_scores = _lexical_scores(query, self.passages)
+        ranked = sorted(
+            (
+                (
+                    int(passage_id),
+                    0.45 * float(semantic_scores[rank])
+                    + 0.55 * lexical_scores[int(passage_id)],
+                )
+                for rank, passage_id in enumerate(passage_ids)
+                if 0 <= passage_id < len(self.passages)
+            ),
+            key=lambda match: match[1],
+            reverse=True,
+        )
+        matches: list[tuple[Passage, float]] = []
+        page_counts: Counter[tuple[str, int]] = Counter()
+        for passage_id, score in ranked:
+            passage = self.passages[passage_id]
+            page_id = (passage.source, passage.page)
+            if page_counts[page_id] >= 2:
+                continue
+            matches.append((passage, score))
+            page_counts[page_id] += 1
+            if len(matches) >= top_k:
+                break
+        return matches
 
 
 def grounded_answer(question: str, results: list[tuple[Passage, float]],
                     min_score: float, max_chars: int = 12000,
-                    introduction: str = "", dosage_sensitive: bool = False) -> dict:
-    valid = [(p, s) for p, s in results if s >= min_score]
-    darija_answer = _darija_summary(question)
-    if darija_answer:
-        citations = [{"source": p.source, "page": p.page, "score": s} for p, s in valid[:3]]
-        if dosage_sensitive:
-            darija_answer += (
-                "\n\nمهم: ما نعطيكش جرعة ولا منتوج كيماوي محدد. "
-                "استاشر مهندس فلاحي وشوف الملصقة الرسمية قبل الاستعمال."
-            )
+                    introduction: str = "", dosage_sensitive: bool = False,
+                    retrieval_query: str = "",
+                    translate_to_derja: Callable[[str], str] | None = None) -> GroundedAnswer:
+    valid = sorted(
+        ((passage, score) for passage, score in results if score >= min_score),
+        key=lambda result: result[1],
+        reverse=True,
+    )
+    score = valid[0][1] if valid else (results[0][1] if results else 0.0)
+    relevant = [
+        (passage, passage_score) for passage, passage_score in valid
+        if not _is_fragmented_arabic(passage.text)
+        and _is_relevant_olive_passage(
+            question,
+            passage,
+            introduction,
+            retrieval_query,
+            passage_score,
+        )
+    ]
+    if not relevant:
         return {
-            "answer": darija_answer,
-            "refused": False,
-            "citations": citations,
-            "score": valid[0][1] if valid else (results[0][1] if results else 0.0),
-        }
-    if not valid:
-        return {
-            "answer": "سامحني، ما عنديش جواب مؤكد على هالسؤال. استاشر مهندس فلاحي.",
+            "answer": (
+                "ما لقيتش في المراجع المحلية معلومة كافية ومباشرة على سؤالك. "
+                "إذا تقصد الزيتون، وضّح اسم المرض أو الأعراض، وما نحبش نخمن التشخيص."
+            ),
             "refused": True,
             "citations": [],
-            "score": results[0][1] if results else 0.0,
+            "score": score,
         }
-    if darija_answer is None:
+
+    passages_by_page: dict[tuple[str, int], list[Passage]] = {}
+    for passage, _ in valid:
+        page_id = (passage.source, passage.page)
+        passages_by_page.setdefault(page_id, []).append(passage)
+    fragmented_pages = {
+        page_id for page_id, passages in passages_by_page.items()
+        if _is_fragmented_arabic(_merge_page_chunks(passages))
+    }
+
+    specific_topic = bool(
+        _OLIVE_SPECIFIC_MARKER.search(_normalized_text(question))
+    )
+    page_limit = 1 if specific_topic else 4
+    selected_pages: set[tuple[str, int]] = set()
+    for passage, _ in relevant:
+        page_id = (passage.source, passage.page)
+        if page_id in fragmented_pages:
+            continue
+        if page_id not in selected_pages:
+            if len(selected_pages) >= page_limit:
+                continue
+            selected_pages.add(page_id)
+    answer_sources = [
+        result for result in relevant
+        if (result[0].source, result[0].page) in selected_pages
+    ]
+    context_query = question
+    if _ALTERNATE_BEARING_MARKER.search(_normalized_text(question)):
+        context_query = f"{question} المعاومة عام صابة عام راحة"
+    elif (
+        _DISEASE_MARKER.search(_normalized_text(question))
+        and _OLIVE_MARKER.search(_normalized_text(question))
+        and not _LEAF_SYMPTOM_MARKER.search(_normalized_text(question))
+        and re.search(r"[\u0600-\u06ff]", question)
+    ):
+        context_query = (
+            f"{question} مرض فطري آفات حشرات عين الطاووس ذبابة بقع"
+        )
+    context = _short_context(answer_sources, max_chars, context_query)
+    if not context:
         return {
-            "answer": "سؤالك خارج الأسئلة المتوفرة في المساعد. اختار التقليم، الري، عين الطاووس، التغذية، أو أمراض الزيتون.",
+            "answer": "ما لقيتش في المراجع المحلية نصًّا واضحًا نجم نجاوبك به.",
             "refused": True,
             "citations": [],
-            "score": valid[0][1],
+            "score": score,
         }
-    context = _darija_summary(question)
     safety_notice = ""
     if dosage_sensitive:
         context = re.sub(
-            r"(?i)[^.\n]*(?:\d+(?:[.,]\d+)?\s*(?:%|ml|l|g|kg|mg|ppm)|dosage|dose|جرعة|جرعات|غرام|كمية)[^.\n]*",
-            "[تفاصيل الجرعات محذوفة للسلامة]",
+            r"(?i)[^.!?؟\n]*(?:\d+(?:[.,]\d+)?\s*(?:%|(?:ml|l|g|kg|mg|ppm)\b)|dosage|dose|جرعة|جرعات|غرام|كمية)[^.!?؟\n]*",
+            "[détails de dosage retirés pour la sécurité]",
             context,
         )
         safety_notice = (
-            "\n\nمهم: نعطيك طرق المكافحة العامة فقط. الجرعات والمنتوج المناسب "
-            "يلزم يتراجع مع الملصقة الرسمية أو مستشار فلاحي."
+            "\n\nمهم: ما نعطيكش جرعة ولا منتوج كيماوي محدد. "
+            "استاشر مهندس فلاحي وشوف الملصقة الرسمية قبل الاستعمال."
         )
-    citations = [{"source": p.source, "page": p.page, "score": s} for p, s in valid[:3]]
-    lead = "هاك الخلاصة:"
+    if translate_to_derja:
+        context = translate_to_derja(context)
+    citations: list[Citation] = []
+    cited_pages: set[tuple[str, int]] = set()
+    for passage, passage_score in answer_sources:
+        page_id = (passage.source, passage.page)
+        if page_id in cited_pages:
+            continue
+        citations.append({
+            "source": passage.source,
+            "page": passage.page,
+            "score": passage_score,
+        })
+        cited_pages.add(page_id)
+    lead = introduction or "حسب المراجع المحلية، هاذي أقرب معلومة لسؤالك:"
     return {
         "answer": f"{lead}\n\n{context}{safety_notice}",
         "refused": False,
         "citations": citations,
-        "score": valid[0][1],
+        "score": score,
     }
 
 
-def _short_context(valid: list[tuple[Passage, float]], max_chars: int) -> str:
+_SENTENCE_SPLIT = re.compile(
+    r"(?<!\bal)(?<!\bspp)(?<!\bsp)(?<!\bcv)(?<!\bfig)(?<!\betc)(?<!\bpp)(?<!\bp)"
+    r"(?<!\b[A-Za-z])(?<!\d)(?<=[.!?؟])\s+",
+    re.IGNORECASE,
+)
+_ARABIC_SECTION_SPLIT = re.compile(
+    r"(?=\s*(?:ثانيًا|ثالثًا|رابعًا|خامسًا|سادسًا)\s*[:：])",
+)
+
+
+def _split_sentences(text: str) -> list[str]:
+    sentences = []
+    for part in _SENTENCE_SPLIT.split(text):
+        sentences.extend(
+            sentence.strip()
+            for sentence in _ARABIC_SECTION_SPLIT.split(part)
+            if sentence.strip()
+        )
+    return sentences or ([text] if text else [])
+
+
+def _merge_page_chunks(passages: list[Passage]) -> str:
+    merged: list[str] = []
+    for passage in sorted(passages, key=lambda item: item.chunk_index):
+        words = passage.text.split()
+        if not words:
+            continue
+        if not merged:
+            merged = words
+            continue
+        if len(words) <= len(merged) and any(
+            merged[start:start + len(words)] == words
+            for start in range(len(merged) - len(words) + 1)
+        ):
+            continue
+        if len(merged) <= len(words) and any(
+            words[start:start + len(merged)] == merged
+            for start in range(len(words) - len(merged) + 1)
+        ):
+            merged = words
+            continue
+
+        for overlap in range(min(len(merged), len(words)), 0, -1):
+            if merged[-overlap:] == words[:overlap]:
+                merged.extend(words[overlap:])
+                break
+            if words[-overlap:] == merged[:overlap]:
+                merged = words[:-overlap] + merged
+                break
+        else:
+            merged.extend(words)
+    return " ".join(merged)
+
+
+def _short_context(
+    valid: list[tuple[Passage, float]],
+    max_chars: int,
+    query: str = "",
+) -> str:
     """Keep the grounded answer readable instead of dumping whole PDF passages."""
-    limit = min(max_chars, 900)
+    limit = min(max_chars, 1600)
+    query_terms = set(_terms(query))
     snippets: list[str] = []
-    for passage, _ in valid[:2]:
-        text = re.sub(r"\s+", " ", passage.text).strip()
-        sentences = re.split(r"(?<=[.!?])\s+", text)
-        snippet = " ".join(sentences[:2]).strip()
+    seen_sentences: set[str] = set()
+    passages_by_page: dict[tuple[str, int], list[Passage]] = {}
+    for passage, _ in valid:
+        page_id = (passage.source, passage.page)
+        if page_id not in passages_by_page and len(passages_by_page) >= 4:
+            continue
+        passages_by_page.setdefault(page_id, []).append(passage)
+    for passages in passages_by_page.values():
+        text = re.sub(
+            r"\s+",
+            " ",
+            _clean_pdf_page(_merge_page_chunks(passages)),
+        ).strip()
+        text = re.sub(
+            r"\s*\d+\s*/\s*\d+\s*(?:(?:تبّع|تابع)\s*)?"
+            r"(?:FERTI\s*NOVA|صابة\s+غدوة\s+تبدا\s+اليوم).*$",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+        text = re.sub(r"^(?:FERTI\s*NOVA)(?![A-Za-z])", "", text, flags=re.IGNORECASE)
+        sentences = _split_sentences(text)
+        if query_terms:
+            ranked_sentences = []
+            for index, sentence in enumerate(sentences):
+                sentence_terms = set(_terms(sentence))
+                match_count = sum(
+                    _term_matches(term, sentence_terms) for term in query_terms
+                )
+                ranked_sentences.append((match_count, index, sentence))
+            ranked_sentences.sort(key=lambda item: item[0], reverse=True)
+            matched = [item for item in ranked_sentences if item[0] > 0][:2]
+            selected_indices = {index for _, index, _ in matched}
+            selected_indices.update(
+                index + 1
+                for _, index, _ in matched
+                if index + 1 < len(sentences)
+            )
+            candidate_sentences = [
+                sentences[index]
+                for index in sorted(selected_indices)[:3]
+            ] or sentences[:3]
+        else:
+            candidate_sentences = sentences[:3]
+        unique_sentences = []
+        for sentence in candidate_sentences:
+            normalized_sentence = _normalized_text(sentence)
+            if normalized_sentence not in seen_sentences:
+                unique_sentences.append(sentence)
+                seen_sentences.add(normalized_sentence)
+        snippet = " ".join(unique_sentences).strip()
         if snippet:
             snippets.append(snippet)
     context = "\n\n".join(f"• {snippet}" for snippet in snippets)
-    return context[:limit].rstrip() + ("…" if len(context) > limit else "")
-
-
-def _darija_summary(question: str) -> str | None:
-    text = question.lower()
-    if re.search(r"نقصّ|نقص|نقلم|تقليم|حش|شذب|نقصر|قص الز", text):
-        return (
-            "التقليم يلزم موسمه حسب عمر الشجرة.\n\n"
-            "باش تقلّم زيتونتك:\n"
-            "• نحي الفروع اليابسة والمريضة والمتشابكة.\n"
-            "• خلّي للبراعم الشمس والتهوية بلا ما تفريط في الأكل الخفيف.\n"
-            "• الوقت الأنسب عادة بعد الحصاد وفي فترة الهدوء، وشوف المهندس عند الشجرة الكبيرة أو المريضة."
-        )
-    if re.search(r"عين الطاووس|عيون|طاووس|cycloconium", text):
-        return (
-            "تشوفه عينيًا كيما هكا:\n\n"
-            "• بقع دائرية داكنة على الأوراق، ساعات تتلفّ بحواف صفراء.\n"
-            "• الأوراق المريضة تنجم تسقط بكثرة وقت الرطوبة والأمطار.\n"
-            "• نحي الأوراق والأغصان المريضة، حسّن تهوية الشجرة، وما تستعملش منتوج كيماوي إلا باستشارة مهندس فلاحي."
-        )
-    if re.search(r"قدّاش|قداش|قداش|قداش", text) and re.search(r"ماء|سقي|روي|ري|جفاف", text):
-        return (
-            "الزيتون ما تتعدّدلوش بالعدد ثابت.\n\n"
-            "الكمية تزيد على حسب عمر الشجرة، الحرارة، التراب ونوع الري. "
-            "السقي يكون عمقاً ووقت الحاجة، وما تخليش الماء يبقى راكد حول الجذور."
-        )
-    if re.search(r"نروي|نرويها|سقي|سقيها|روي|الري|ري الزيتون", text):
-        return (
-            "كيفاش تسقي الزيتون:\n\n"
-            "• سقي عميق ومن وقت لوقت، وما تعاودش كل يوم بلا حاجة.\n"
-            "• ري الصباح البكر أو آخر النهار وقت الجو حار.\n"
-            "• تجنب البلل المستمر، وراقب تراب الجذور باش تتفادّى التعفن."
-        )
-    if re.search(r"تأثير.*الري|الري.*تأثير|تأثير الري", text):
-        return (
-            "الري الجيد ينفع النمو والإثمار ويمنع الجفاف، أما الزيادة تنجم تعطل التهوية وتسَبّب تعفن الجذور."
-        )
-    if re.search(r"عناصر|غذائي|تسميد|حديد|بورون|زنك|احتاج|تحتاج|اليحم", text):
-        if re.search(r"حديد", text):
-            return (
-                "نقص الحديد يبان غالباً كيما اصفرار الأوراق الحديثة مع بقاء الأعصاب خضراء.\n"
-                "تأكد من تشخيصك بتحليل الورق أو التراب قبل التسميد."
-            )
-        if re.search(r"بورون|زنك", text):
-            return (
-                "البورون والزنك يحتاجهم الزيتون بكميات صغيرة للنمو والإزهار والإثمار.\n"
-                "لا زادك ولا نقصك مهم: حدد احتياجك على جهل بتحليل ورقي أو ترابي واستشارة مختص."
-            )
-        return (
-            "الزيتون يحتاج عناصر كبيرة كالأزوت والفوسفور والبوتاسيوم، وعناصر صغيرة كالحديد والزنك والبورون.\n"
-            "الكمية والنوع يتحددوا بعمر الشجرة، التحليل، ونوع التراب."
-        )
-    if re.search(r"مرض|أمراض|أوراق.*تصفر|فطري|نقص", text):
-        return (
-            "المرض الفطري غالباً يطلع بقع وتعفن وانتشار على الأوراق أو الأغصان.\n"
-            "نقص التغذية عادة يسبب اصفرار موزع على الورقات، ويختلف حسب المغذي الناقص.\n"
-            "اللون وحده ما يكفيش للتشخيص؛ أبعت صورة قريبة أو استاشر مهندس فلاحي."
-        )
-    if re.search(r"أوراق.*تصفر|أوراقها.*صفر|الوراق.*اصفر|أوراق الزيتون.*صفر", text):
-        return (
-            "اصفرار الأوراق ينجم يكون من نقص تغذية، ري زايد أو ناقص، أو مرض.\n"
-            "شوف إذا الاصفرار قدّام الأعصاب ولا على حواف الأوراق ولا عموم الشجرة، "
-            "وانتظر التشخيص النهائي حتى تعمل تحليل للتربة والورق."
-        )
-    if re.search(r"نميز|ميّز|فرّق|فطري.*غذائي|غذائي.*فطري", text):
-        return (
-            "المرض الفطري عادة يظهر بقعًا محددة أو تعفنًا وانتشارًا على الورقة.\n"
-            "نقص التغذية غالباً يسبب اصفراراً منتظماً أكثر، ويتأثر بمرتبة الورقة حسب العنصر الناقص.\n"
-            "لا تشخّص نهائياً باللون وحده؛ الصُورة والتحليل هما الأدق."
-        )
-    return None
+    if len(context) <= limit:
+        return context
+    cut = context[:limit].rsplit(" ", 1)[0].rstrip()
+    return (cut or context[:limit].rstrip()) + "…"

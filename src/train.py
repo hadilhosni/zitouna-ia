@@ -17,15 +17,21 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=16)
     args = parser.parse_args()
-    transform = transforms.Compose([
+    train_transform = transforms.Compose([
         transforms.Resize((224, 224)), transforms.RandomHorizontalFlip(),
         transforms.RandomRotation(15), transforms.ToTensor(),
         transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
     ])
-    dataset = datasets.ImageFolder(args.data, transform=transform)
+    eval_transform = transforms.Compose([
+        transforms.Resize((224, 224)), transforms.ToTensor(),
+        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+    ])
+    dataset = datasets.ImageFolder(args.data, transform=train_transform)
     if not dataset.classes:
         raise ValueError(f"Aucune classe d'image trouvée dans {args.data}.")
+    val_dataset = datasets.ImageFolder(args.val_data, transform=eval_transform)
     loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True, num_workers=0)
+    val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=0)
     model = build_model(len(dataset.classes))
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
     loss_fn = nn.CrossEntropyLoss()
@@ -44,8 +50,6 @@ def main() -> None:
         val_loss = 0.0
         val_correct = 0
         val_count = 0
-        val_dataset = datasets.ImageFolder(args.val_data, transform=transform)
-        val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=0)
         with torch.inference_mode():
             for images, labels in val_loader:
                 logits = model(images)
